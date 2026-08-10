@@ -257,6 +257,10 @@ def calculate_target_fov_illumination_grid(
     df_target_fovs,
     x_width,
     y_width,
+    # NOTE: This is a significant change from the archived version, which assumed
+    # a fixed round-0 analysis. The current implementation supports a selected round
+    # so the same pipeline can be run against different experimental rounds.
+    target_round=0,
     bin_step=50,
     signal_percentile=97,
     convert_to_photoe=True,
@@ -270,8 +274,9 @@ def calculate_target_fov_illumination_grid(
 
     For each FOV:
       1. Load df_box_info from its parquet file.
-      2. Identify ON sources in round 0: a spot is ON for channel i when its
-         r0ci value is strictly the maximum across all r0c* channels.
+        2. Identify ON sources in the selected round: a spot is ON for channel i
+            when its r<target_round>ci value is strictly the maximum across all
+            r<target_round>c* channels.
       3. Bin those ON-source positions onto a (x_width x y_width) / bin_step grid
          and compute the signal_percentile-th percentile per bin  →  fov_matrix.
       4. Normalise fov_matrix by its sum (removes absolute brightness differences).
@@ -283,6 +288,8 @@ def calculate_target_fov_illumination_grid(
         Must contain columns 'FOV' and 'parquet_path'.
     x_width, y_width : int
         FOV dimensions in pixels.
+    target_round : int
+        Round index to analyze (default 0).
     bin_step : int
         Spatial bin size in pixels (default 50).
     signal_percentile : float
@@ -296,7 +303,7 @@ def calculate_target_fov_illumination_grid(
     Returns
     -------
     dict  {channel_col: np.ndarray shape (n_x_bins, n_y_bins)}
-        Median normalised flatness matrix per round-0 channel.
+        Median normalised flatness matrix per selected-round channel.
     """
     from ipa_io_interface_lib import create_box_info_df_from_parquet
 
@@ -306,7 +313,8 @@ def calculate_target_fov_illumination_grid(
     n_x = len(x_bin_edges) - 1
     n_y = len(y_bin_edges) - 1
 
-    r0c_cols = None  # detected on first valid FOV
+    target_round = int(target_round)
+    target_cols = None  # detected on first valid FOV
     n_channels = None
     all_matrices = (
         []
@@ -336,24 +344,28 @@ def calculate_target_fov_illumination_grid(
         if df.empty:
             continue
 
-        # -- detect round-0 channel columns once --
-        if r0c_cols is None:
-            r0c_cols = sorted(
-                [c for c in df.columns if re.match(r"^r0c\d+$", c)],
-                key=lambda c: int(re.search(r"\d+", c).group()),
+        # -- detect selected-round channel columns once --
+        # This replaces the archived r0c* assumption with a generalized round-based
+        # pattern, allowing the same flatfielding logic to work for alternate rounds.
+        if target_cols is None:
+            target_cols = sorted(
+                [c for c in df.columns if re.match(rf"^r{target_round}c\d+$", c)],
+                key=lambda c: int(re.search(r"c(\d+)$", c).group(1)),
             )
-            n_channels = len(r0c_cols)
+            n_channels = len(target_cols)
             if n_channels == 0:
-                print("  [Warning] No r0c* columns found — aborting.")
+                print(
+                    f"  [Warning] No r{target_round}c* columns found — aborting."
+                )
                 return {}
 
         # -- keep only needed columns, cast intensities to float32 --
-        needed = ["x", "y"] + r0c_cols
+        needed = ["x", "y"] + target_cols
         df = df[[c for c in needed if c in df.columns]]
-        r0_vals = df[r0c_cols].to_numpy(dtype=np.float32)  # (N, n_ch)
+        target_vals = df[target_cols].to_numpy(dtype=np.float32)  # (N, n_ch)
 
         # -- ON-source mask: channel with max signal (vectorized) --
-        max_ch = r0_vals.argmax(axis=1)  # (N,)
+        max_ch = target_vals.argmax(axis=1)  # (N,)
 
         # -- bin positions vectorially --
         xi = np.digitize(df["x"].to_numpy(), x_bin_edges) - 1
@@ -371,7 +383,7 @@ def calculate_target_fov_illumination_grid(
 
             # -- per-bin percentile via pandas groupby --
             pct = (
-                pd.Series(r0_vals[on_mask, ch_idx], index=flat_bin[on_mask])
+                pd.Series(target_vals[on_mask, ch_idx], index=flat_bin[on_mask])
                 .groupby(level=0)
                 .quantile(signal_percentile / 100.0)
             )
@@ -404,14 +416,14 @@ def calculate_target_fov_illumination_grid(
     stacked = np.stack(all_matrices, axis=0)  # shape (n_fovs, n_channels, n_x, n_y)
     result = {
         col: np.nanmedian(stacked[:, ch_idx, :, :], axis=0)
-        for ch_idx, col in enumerate(r0c_cols)
+        for ch_idx, col in enumerate(target_cols)
     }
     result["x_bin_centers"] = x_bin_centers
     result["y_bin_centers"] = y_bin_centers
 
     print(
         f"  [illumination grid] Done — median over {fov_count} FOVs, "
-        f"{n_channels} channels: {r0c_cols}"
+        f"{n_channels} channels: {target_cols}"
     )
     return result
 
@@ -737,29 +749,32 @@ def process_experiment_flatfield(
     illumination_grid_right,
     output_folder,
     experiment_name_header,
+    target_round=0,
     save_maps=True,
     overlap_bins=5,
     poly_degree=4,
 ):
-    """Compute and save flatfield maps for all shared channels matching r0c<index>."""
+    """Compute and save flatfield maps for shared channels in the selected round."""
     from numpy.polynomial.polynomial import polyvander2d, polyval2d
+
+    target_round = int(target_round)
 
     x_centers = illumination_grid_left["x_bin_centers"]
     y_centers = illumination_grid_left["y_bin_centers"]
 
+    channel_pattern = re.compile(rf"^r{target_round}c\d+$")
     channel_keys = sorted(
         channel
         for channel in illumination_grid_left
         if (
             channel in illumination_grid_right
-            and channel.startswith("r0c")
-            and channel[3:].isdigit()
+            and channel_pattern.match(channel)
         )
     )
 
     if not channel_keys:
         raise ValueError(
-            "No shared channels matching the r0c<index> pattern were found."
+            f"No shared channels matching the r{target_round}c<index> pattern were found."
         )
 
     # Grid of bin centres in original pixel coordinates

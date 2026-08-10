@@ -693,7 +693,7 @@ def calculate_S2N_from_box_info_df(
 # --------------------------------------------------------------------------------------------------
 # -- Feature intensity tables from Parquet files --
 # --------------------------------------------------------------------------------------------------
-# -- uses teh ParquetWrapper class to read CAT, AMP, and VOX files and create dataframes -
+# -- uses the ParquetWrapper class to read CAT, AMP, and VOX files and create dataframes -
 
 
 def create_vxl_info_df_from_parquet(
@@ -801,12 +801,43 @@ def _parse_fov_index(stem):
         return None
 
 
+def _parse_round_index(path_or_stem):
+    """Extract numeric round index from RND01/Round01 tokens in names or paths."""
+    if path_or_stem is None:
+        return None
+
+    path_obj = Path(str(path_or_stem))
+    filename = path_obj.name
+
+    # Match filename tokens like "RND01", "Round01", "_RND01_", or "-Round01-".
+    match = re.search(
+        r"(?:^|[_-])(?:RND|Round)_?(\d{2})(?:[_-]|\.|$)",
+        filename,
+        flags=re.IGNORECASE,
+    )
+    if match is not None:
+        return int(match.group(1))
+
+    # Fall back to path segments like "Round01", "Round_01", or "RND01".
+    for part in reversed(path_obj.parts):
+        folder_match = re.match(r"^(?:RND|Round)_?(\d{2})$", part, flags=re.IGNORECASE)
+        if folder_match is not None:
+            return int(folder_match.group(1))
+
+    return None
+
+
 def create_fov_files_df(well_folder, check_for_vmf=True):
+    # NOTE: This function is a major robustness improvement over the archived code.
+    # It aggregates VMF, CAT parquet, DAPI, and AMP files in one pass and infers
+    # available rounds and FOV metadata instead of depending on a single naming convention.
     parquet_by_idx = {}
+    amp_rounds_by_idx = {}
     dapi_by_idx = {}
     vmf_by_idx = {}
 
     _re_parquet = re.compile(r"^CAT.+\.parquet$", re.IGNORECASE)
+    _re_amp = re.compile(r"^AMP.+\.parquet$", re.IGNORECASE)
     _re_dapi = re.compile(r"^FOV.+_405_Nuc\.tif$", re.IGNORECASE)
 
     # -- single directory walk to collect all three file types at once --
@@ -817,6 +848,11 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
                 idx = _parse_fov_index(fpath.stem)
                 if idx is not None:
                     parquet_by_idx[idx] = fpath
+            elif _re_amp.match(fname):
+                idx = _parse_fov_index(fpath.stem)
+                round_idx = _parse_round_index(fpath)
+                if idx is not None and round_idx is not None:
+                    amp_rounds_by_idx.setdefault(idx, set()).add(round_idx)
             elif _re_dapi.match(fname):
                 idx = _parse_fov_index(fpath.stem)
                 if idx is not None:
@@ -840,14 +876,30 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
                 print(f"Warning: skipping vmf with unexpected name: {vmf_file.name}")
                 continue
             fov_c_str, fov_r_str = cr
+            parquet_file = parquet_by_idx.get(fov_index)
+            dapi_file = dapi_by_idx.get(fov_index)
+            rounds_available = sorted(amp_rounds_by_idx.get(fov_index, set()))
+            if not rounds_available:
+                fallback_round = _parse_round_index(
+                    parquet_file
+                    if parquet_file is not None
+                    else vmf_file
+                    if vmf_file is not None
+                    else dapi_file
+                )
+                rounds_available = [fallback_round] if fallback_round is not None else []
+
+            round_index = rounds_available[0] if rounds_available else None
             fov_records.append(
                 {
                     "FOV": fov_index,
                     "FOV_C": int(fov_c_str),
                     "FOV_R": int(fov_r_str),
+                    "round": round_index,
+                    "rounds_available": rounds_available,
                     "vmf_path": vmf_file,
-                    "parquet_path": parquet_by_idx.get(fov_index),
-                    "dapi_path": dapi_by_idx.get(fov_index),
+                    "parquet_path": parquet_file,
+                    "dapi_path": dapi_file,
                 }
             )
     else:
@@ -861,15 +913,23 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
                 "Warning: no VMF files found. Building FOV table from parquet/dapi files."
             )
 
-        all_fov_indices = sorted(set(parquet_by_idx) | set(dapi_by_idx))
+        all_fov_indices = sorted(set(parquet_by_idx) | set(dapi_by_idx) | set(amp_rounds_by_idx))
         for fov_index in all_fov_indices:
             source_file = parquet_by_idx.get(fov_index) or dapi_by_idx.get(fov_index)
             cr = _parse_cr(source_file.stem) if source_file is not None else None
+            rounds_available = sorted(amp_rounds_by_idx.get(fov_index, set()))
+            if not rounds_available:
+                fallback_round = _parse_round_index(source_file)
+                rounds_available = [fallback_round] if fallback_round is not None else []
+
+            round_index = rounds_available[0] if rounds_available else None
             fov_records.append(
                 {
                     "FOV": fov_index,
                     "FOV_C": int(cr[0]) if cr is not None else None,
                     "FOV_R": int(cr[1]) if cr is not None else None,
+                    "round": round_index,
+                    "rounds_available": rounds_available,
                     "vmf_path": None,
                     "parquet_path": parquet_by_idx.get(fov_index),
                     "dapi_path": dapi_by_idx.get(fov_index),

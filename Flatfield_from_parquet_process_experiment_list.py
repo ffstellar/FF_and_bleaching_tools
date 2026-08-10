@@ -1,4 +1,6 @@
 from pathlib import Path
+import re
+import pandas as pd
 
 from signalReportFromParquet_lib import (
     visualize_FOV_field_layout,
@@ -21,16 +23,15 @@ from flatfielding_report_lib import (
 # -------------------------------------------------------------------------------------------
 
 # -- INPUT:: output folder for flatfield & Bleaching output files.  --
-OUTPUT_FOLDER = r"C:\Users\FrancoisFinet\OneDrive - Stellaromics\Documents\V4_IPA_performance evaluation\Flatfielding_report_from_parquet\Alpha3_1kSingleBase_Coronal"
+OUTPUT_FOLDER = r"Z:\Kayla_Troutman\Photobleaching_Quant_20260731"
 
-
-# -- INPUT::  experiemtn list need to be single well data provide the well folder if an experiment contains multiple wells.
+# -- INPUT::  experiment list -- list of experiment folders to process.
 experiment_list = [
     # -- multi-run example : Alpha 2 mixing impact --
     # r"Y:\V4_Data\Alpha2\P121003131809_noAntifade\Run01\A1",
     # r"Y:\V4_Data\Alpha2\P121003131809_FTantifade_Fresh\Run01\A1",
-    # -- Single run example : Alpha 3 - 1k single base --
-    r"W:\V4\061826_1K-500_1NT\P126069011918_Run01_1k_Coronal_7Rounds\P126069011918_Run01_1k_Coronal"
+    # -----------------------------------------------
+    r"W:\V4\071626_100um_1K-500_1NT\P126069011951_1K_100um_Sagittal_7Rounds",
 ]
 
 # -- INPUT:: experiment_header is added as file name header for all the files saved.
@@ -38,17 +39,26 @@ experiment_name_header_list = [
     # -- multi-run example : Alpha 2 mixing impact --
     # f"PYXA_Alpha2_20260608_Bleaching_P121003131809_noAntifade_",
     # f"PYXA_Alpha2_20260610_Bleaching_P121003131809_FTantifade_Fresh_",
-    # -- Alpha 3 - 1k single base --
-    f"PYXA_Alpha3_20240618_P126069011918_1kSingleBase_Coronal_",
+    # ------------------------------------------------
+    f"P126069011951_1K_100um_Sagittal_7Rounds_",
 ]
 
+# -- optional INPUT:: set to None to process all detected rounds, or provide
+# -- a list of 1-based round numbers to process only selected rounds.
+# -- example: [1, 3, 5]
+SELECT_ROUNDS = None
+
+# -- Minimum number of usable FOVs required in a well (combined across regions)
+# -- to run flatfield processing. Wells below this threshold will be skipped.
+# -- Recommended to set this to at least 200 for reliable flatfield generation.
+MIN_USEABLE_FOVS_PER_WELL = 200
 
 # -- conversion to photo-e:
 # -- WARNING :: the following assumes that what is contained in the parquet files is :
 # - Signal is expressed in counts and background & bias subtracted
 # - background is expressed in counts and INCLUDES THE BIAS
 # if parquet files are changed to photo-e or if background is bias subtracted, the following
-# need to be adapted accordingly by changing teh bias/gain values given as arguments
+# need to be adapted accordingly by changing the bias/gain values given as arguments
 CONVERT_TO_PHOTOE = True
 
 OFFSET1 = 48.0  # camera offset , in DN .Offset Value used by Kyle in BG estimation algorithm
@@ -60,164 +70,317 @@ GAIN2 = 0.33  # photo e-/DN, 750 channel
 # -- DO NOT EDIT AFTER THIS --
 # -------------------------------------------------------------------------------------------
 
+def _experiment_output_folder_name(experiment_name_header):
+    # Create a safe folder name by stripping whitespace and replacing invalid characters
+    folder_name = str(experiment_name_header).strip().rstrip("_")
+    if not folder_name:
+        folder_name = "experiment"
+    return re.sub(r'[<>:"/\\|?*]', "_", folder_name)
+
+
+def _iter_output_region_roots(well_folder):
+    # This function returns a list of tuples containing (analysis_group_name, region_name, region_dir).
+    # The analysis_group_name is the name of the subfolder under "Pipeline" (if it exists),
+    # and the region_name is the name of the subfolder under the analysis group (if it exists).
+    # If there are no "Pipeline" folders, it returns a single tuple with (None, None, well_folder).
+
+
+    pipeline_roots = []
+    for child in well_folder.iterdir():
+        if child.is_dir() and child.name.lower() == "pipeline":
+            pipeline_roots.append(child)
+
+    if pipeline_roots:
+        region_specs = []
+        for pipeline_root in sorted(set(pipeline_roots), key=lambda p: str(p)):
+            for entry in sorted(pipeline_root.iterdir()):
+                if not entry.is_dir():
+                    continue
+                child_regions = [p for p in entry.iterdir() if p.is_dir()]
+                if child_regions:
+                    for region_dir in sorted(child_regions, key=lambda p: p.name):
+                        region_specs.append((entry.name, region_dir.name, region_dir))
+                else:
+                    region_specs.append((entry.name, None, entry))
+        if region_specs:
+            return region_specs
+
+    return [(None, None, well_folder)]
+
+# confirm that the experiment list and header list have the same length
+if len(experiment_list) != len(experiment_name_header_list):
+    raise ValueError(
+        "experiment_list and experiment_name_header_list must have the same length."
+    )
+
 
 # ----------------------------------------------------------------------------------------------
 # -- iterating over all well folders found --
 # ----------------------------------------------------------------------------------------------
 
-for experiment_index in range(len(experiment_list)):
+total_experiments = len(experiment_list)
+
+for experiment_index in range(total_experiments):
     try:
         # -- single well folder and name header --
         experiment_folder = experiment_list[experiment_index]
         experiment_name_header = experiment_name_header_list[experiment_index]
 
-        # -- find all well folders in experiment folder --
+        # -- print experiment info --
+        print("\n" + "=" * 80)
+        print(f" EXPERIMENT [{experiment_index + 1}/{total_experiments}]: {experiment_name_header}")
+        print(f" Path: {experiment_folder}")
+        print("=" * 80)
+
+        # -- create output folder for this experiment --
+        experiment_output_folder = (
+            Path(OUTPUT_FOLDER)
+            / _experiment_output_folder_name(experiment_name_header)
+        )
+        experiment_output_folder.mkdir(parents=True, exist_ok=True)
+
+        # -- find all well folders in the experiment folder --
         all_well_folders = find_well_folders(experiment_folder)
+        total_wells = len(all_well_folders)
+        print(f"[INFO] Discovered {total_wells} well(s) in experiment folder.")
 
-        for well_index in range(len(all_well_folders)):
+        for well_index in range(total_wells):
+            well_folder = all_well_folders["well_folder"].iloc[well_index]
+            well_name = well_folder.name
+
+            # -- create output folder for this well --
+            OUTPUT_FOLDER_WELL = experiment_output_folder / f"Well_{well_name}"
+            OUTPUT_FOLDER_WELL.mkdir(parents=True, exist_ok=True)
+
+            # -- print well info --
+            print("\n" + "-" * 70)
+            print(f" Processing Well [{well_index + 1}/{total_wells}]: {well_name}")
+            print(f" Well Folder: {well_folder}")
+            print("-" * 70)
+
             try:
-                well_name = all_well_folders["well_folder"].iloc[well_index].name
+                # 1. Discover sub-regions
+                well_region_roots = _iter_output_region_roots(well_folder)
+                total_regions = len(well_region_roots)
+                print(f"  [INFO] Found {total_regions} region/analysis group folder(s).")
 
-                df_fov_files = create_fov_files_df(
-                    all_well_folders["well_folder"].iloc[well_index], check_for_vmf=True
-                )
+                all_region_fov_dfs = []
+                all_target_left_dfs = []
+                all_target_right_dfs = []
 
-                # -- find target FOVs for report generation based on row direction and edge buffer --
-                # -- left scan --
-                fov_group_left = find_fov_ranges_by_row(
-                    df_fov_files, motion_direction="left", edge_buffer=2
-                )
-                target_fov_nums_left = set(
-                    fov_num
-                    for start, end in fov_group_left
-                    for fov_num in range(start, end + 1)
-                )
-                df_target_fovs_left = df_fov_files[
-                    df_fov_files["FOV"].isin(target_fov_nums_left)
-                ]
+                # 2. Iterate each region independently to isolate FOV parsing
+                for region_idx, (analysis_group_name, region_name, region_dir) in enumerate(well_region_roots, start=1):
+                    region_label = f"{analysis_group_name or 'Root'}/{region_name or 'Default'}"
+                    print(f"\n  --> Scanning Sub-region [{region_idx}/{total_regions}]: {region_label}")
+                    print(f"      Path: {region_dir}")
 
-                # -- right scan --
-                fov_group_right = find_fov_ranges_by_row(
-                    df_fov_files, motion_direction="right", edge_buffer=2
-                )
-                target_fov_nums_right = set(
-                    fov_num
-                    for start, end in fov_group_right
-                    for fov_num in range(start, end + 1)
-                )
-                df_target_fovs_right = df_fov_files[
-                    df_fov_files["FOV"].isin(target_fov_nums_right)
-                ]
+                    df_region_fovs = create_fov_files_df(region_dir, check_for_vmf=True).copy()
+                    print(f"      Parsed {len(df_region_fovs)} FOV records from directory.")
 
-                # -- visualize FOV layout for the target FOVs --
-                SAVE_FOV_LAYOUT = True  # set to False to skip this figure
+                    # Assign a unique FOV_LAYOUT_ID purely for layout visualizations
+                    unique_prefix = f"R{region_idx}_"
+                    df_region_fovs["FOV_LAYOUT_ID"] = unique_prefix + df_region_fovs["FOV"].astype(str)
+
+                    # Parse left target FOVs for THIS region
+                    fov_group_left = find_fov_ranges_by_row(
+                        df_region_fovs, motion_direction="left", edge_buffer=2
+                    )
+                    target_nums_left = set(
+                        fov_num for start, end in fov_group_left for fov_num in range(start, end + 1)
+                    )
+                    df_left = df_region_fovs[df_region_fovs["FOV"].isin(target_nums_left)].copy()
+
+                    # Parse right target FOVs for THIS region
+                    fov_group_right = find_fov_ranges_by_row(
+                        df_region_fovs, motion_direction="right", edge_buffer=2
+                    )
+                    target_nums_right = set(
+                        fov_num for start, end in fov_group_right for fov_num in range(start, end + 1)
+                    )
+                    df_right = df_region_fovs[df_region_fovs["FOV"].isin(target_nums_right)].copy()
+
+                    all_region_fov_dfs.append(df_region_fovs)
+                    all_target_left_dfs.append(df_left)
+                    all_target_right_dfs.append(df_right)
+
+                    print(f"      Selected FOVs -> Left Scan: {len(df_left)} | Right Scan: {len(df_right)}")
+
+                # 3. Concatenate all regions into combined well-level DataFrames
+                print("\n  [INFO] Merging target FOVs across all sub-regions...")
+                df_fov_files = pd.concat(all_region_fov_dfs, ignore_index=True)
+                df_target_fovs_left = pd.concat(all_target_left_dfs, ignore_index=True)
+                df_target_fovs_right = pd.concat(all_target_right_dfs, ignore_index=True)
+
+                total_useable_left = len(df_target_fovs_left)
+                total_useable_right = len(df_target_fovs_right)
+                total_useable_fovs = total_useable_left + total_useable_right
+                print(f"  [SUMMARY] Combined Target FOVs -> Total Left: {total_useable_left} | Total Right: {total_useable_right}")
+
+                readme_path = OUTPUT_FOLDER_WELL / "readme.txt"
+
+                # Check minimum FOV threshold
+                if total_useable_fovs < MIN_USEABLE_FOVS_PER_WELL:
+                    warning_msg = (
+                        f"Well {well_name} has fewer than minimum required useable FOVs "
+                        f"({MIN_USEABLE_FOVS_PER_WELL}). "
+                        f"Detected Left={total_useable_left}, Right={total_useable_right}, "
+                        f"Total={total_useable_fovs}. "
+                        "Skipping flatfield generation for this well."
+                    )
+                    print(f"  [WARNING] {warning_msg}")
+
+                    readme_text = (
+                        "Flatfield processing was skipped for this well.\n\n"
+                        f"Well: {well_name}\n"
+                        f"Minimum required usable FOVs: {MIN_USEABLE_FOVS_PER_WELL}\n"
+                        f"Detected Left={total_useable_left}, Right={total_useable_right}, Total={total_useable_fovs}\n\n"
+                        f"Reason: {warning_msg}\n"
+                    )
+                    readme_path.write_text(readme_text, encoding="utf-8")
+                    print(f"  [INFO] Wrote skip reason to: {readme_path}")
+                    continue
+
+                readme_text = (
+                    "Flatfield processing threshold check passed for this well.\n\n"
+                    f"Well: {well_name}\n"
+                    f"Minimum required usable FOVs: {MIN_USEABLE_FOVS_PER_WELL}\n"
+                    f"Detected Left={total_useable_left}, Right={total_useable_right}, Total={total_useable_fovs}\n"
+                )
+                readme_path.write_text(readme_text, encoding="utf-8")
+                print(f"  [INFO] Wrote threshold summary to: {readme_path}")
+
+                # 4. Generate combined layout images showing ALL regions together (safely using FOV_LAYOUT_ID)
+                SAVE_FOV_LAYOUT = True # set to False to skip this figure
                 if SAVE_FOV_LAYOUT:
+                    print(f"  [INFO] Generating unified well-level FOV layout figures for all regions in Well {well_name}...")
+                    df_layout_all = df_fov_files.copy()
+                    df_layout_all["FOV"] = df_layout_all["FOV_LAYOUT_ID"]
+
                     fig_layout_left = visualize_FOV_field_layout(
-                        df_fov_files,
-                        HIGHLIGHT_FOVS=df_target_fovs_left["FOV"].tolist(),
+                        df_layout_all,
+                        HIGHLIGHT_FOVS=df_target_fovs_left["FOV_LAYOUT_ID"].tolist(),
                         COLOR_FIELD=None,
                         COLOR_MAP="viridis",
+                        well_name=well_name,
                         px_size_um=0.115,
-                        FOV_x_size_um=None,
-                        FOV_y_size_um=None,
-                        min_value_range=None,
-                        max_value_range=None,
                     )
                     fig_layout_right = visualize_FOV_field_layout(
-                        df_fov_files,
-                        HIGHLIGHT_FOVS=df_target_fovs_right["FOV"].tolist(),
+                        df_layout_all,
+                        HIGHLIGHT_FOVS=df_target_fovs_right["FOV_LAYOUT_ID"].tolist(),
                         COLOR_FIELD=None,
                         COLOR_MAP="viridis",
+                        well_name=well_name,
                         px_size_um=0.115,
-                        FOV_x_size_um=None,
-                        FOV_y_size_um=None,
-                        min_value_range=None,
-                        max_value_range=None,
                     )
-
-                    output_dir = Path(OUTPUT_FOLDER)
-                    output_dir.mkdir(parents=True, exist_ok=True)
 
                     fig_layout_left.savefig(
-                        output_dir
-                        / f"{experiment_name_header}_Well{well_name}_FOV_layout_left.png"
+                        OUTPUT_FOLDER_WELL / f"{experiment_name_header}_Well{well_name}_FOV_layout_left.png"
                     )
                     fig_layout_right.savefig(
-                        output_dir
-                        / f"{experiment_name_header}_Well{well_name}_FOV_layout_right.png"
+                        OUTPUT_FOLDER_WELL / f"{experiment_name_header}_Well{well_name}_FOV_layout_right.png"
+                    )
+                    print("  [SUCCESS] Saved unified layout figures to well folder.")
+
+                # 5. Detect available rounds across combined data
+                if "rounds_available" in df_fov_files.columns:
+                    rounds_in_target_fovs = sorted({
+                        int(round_num)
+                        for rounds_list in df_fov_files["rounds_available"].dropna()
+                        for round_num in rounds_list if round_num is not None
+                    })
+                else:
+                    rounds_in_target_fovs = sorted(df_fov_files["round"].dropna().astype(int).unique().tolist())
+
+                print(f"  [INFO] Detected rounds in FOV metadata: {rounds_in_target_fovs}")
+
+                if SELECT_ROUNDS is None:
+                    rounds_to_process = rounds_in_target_fovs
+                else:
+                    selected_rounds = sorted({int(r) for r in SELECT_ROUNDS})
+                    rounds_to_process = [r for r in rounds_in_target_fovs if r in selected_rounds]
+                    skipped = sorted(set(selected_rounds) - set(rounds_in_target_fovs))
+                    if skipped:
+                        print(f"  [WARNING] Selected rounds not found in dataset and skipped: {skipped}")
+
+                print(f"  [INFO] Target rounds selected for processing: {rounds_to_process}")
+
+                # 6. Process flatfields once per round using combined FOV tables (retaining raw numeric FOVs)
+                FOV_X_WIDTH = 3103
+                FOV_Y_WIDTH = 2083
+                total_rounds = len(rounds_to_process)
+
+                for rnd_idx, TARGET_ROUND in enumerate(rounds_to_process, start=1):
+                    ROUND_FOLDER_NAME = TARGET_ROUND
+                    TARGET_ROUND_IDX = int(TARGET_ROUND) - 1
+
+                    print(f"\n  ---> Processing Round [{rnd_idx}/{total_rounds}]: Round_{ROUND_FOLDER_NAME} (0-index: {TARGET_ROUND_IDX})")
+
+                    OUTPUT_FOLDER_ROUND = OUTPUT_FOLDER_WELL / f"Round_{ROUND_FOLDER_NAME}"
+                    OUTPUT_FOLDER_ROUND.mkdir(parents=True, exist_ok=True)
+
+                    print("       Calculating left-scan illumination grid...")
+                    illumination_grid_left = calculate_target_fov_illumination_grid(
+                        df_target_fovs_left,
+                        x_width=FOV_X_WIDTH,
+                        y_width=FOV_Y_WIDTH,
+                        target_round=TARGET_ROUND_IDX,
+                        bin_step=100,
+                        signal_percentile=85,
+                        convert_to_photoe=CONVERT_TO_PHOTOE,
+                        bias1=OFFSET1, gain1=GAIN1, bias2=OFFSET2, gain2=GAIN2,
                     )
 
-                # ---------------------------------------------------------------
-                # -- calculating illumination grid for target fovs --
-                # ---------------------------------------------------------------
-                # FOV dimensions in pixels (adjust to match your imaging system)
-                FOV_X_WIDTH = 3103  # 1551
-                FOV_Y_WIDTH = 2083  # 1041
+                    print("       Calculating right-scan illumination grid...")
+                    illumination_grid_right = calculate_target_fov_illumination_grid(
+                        df_target_fovs_right,
+                        x_width=FOV_X_WIDTH,
+                        y_width=FOV_Y_WIDTH,
+                        target_round=TARGET_ROUND_IDX,
+                        bin_step=100,
+                        signal_percentile=85,
+                        convert_to_photoe=CONVERT_TO_PHOTOE,
+                        bias1=OFFSET1, gain1=GAIN1, bias2=OFFSET2, gain2=GAIN2,
+                    )
 
-                illumination_grid_left = calculate_target_fov_illumination_grid(
-                    df_target_fovs_left,
-                    x_width=FOV_X_WIDTH,
-                    y_width=FOV_Y_WIDTH,
-                    bin_step=100,
-                    signal_percentile=85,
-                    convert_to_photoe=CONVERT_TO_PHOTOE,
-                    bias1=OFFSET1,
-                    gain1=GAIN1,
-                    bias2=OFFSET2,
-                    gain2=GAIN2,
-                )
+                    # illumination_grid is a dict:
+                    #   keys  : 'r0c0', 'r0c1', ... (one per channel) + 'x_bin_centers', 'y_bin_centers'
+                    #   values: np.ndarray shape (n_x_bins, n_y_bins) — mean normalised flatness matrix
 
-                illumination_grid_right = calculate_target_fov_illumination_grid(
-                    df_target_fovs_right,
-                    x_width=FOV_X_WIDTH,
-                    y_width=FOV_Y_WIDTH,
-                    bin_step=100,
-                    signal_percentile=85,
-                    convert_to_photoe=CONVERT_TO_PHOTOE,
-                    bias1=OFFSET1,
-                    gain1=GAIN1,
-                    bias2=OFFSET2,
-                    gain2=GAIN2,
-                )
+                    # -- normalize illumination to quarter-center mean for each channel --
+                    print("       Normalizing grids to center intensity...")
+                    for channel in illumination_grid_left:
+                        if channel.startswith("r"):
+                            illumination_grid_left[channel] /= get_illumination_center_value(illumination_grid_left[channel])
 
-                # illumination_grid is a dict:
-                #   keys  : 'r0c0', 'r0c1', ... (one per channel) + 'x_bin_centers', 'y_bin_centers'
-                #   values: np.ndarray shape (n_x_bins, n_y_bins) — mean normalised flatness matrix
+                    for channel in illumination_grid_right:
+                        if channel.startswith("r"):
+                            illumination_grid_right[channel] /= get_illumination_center_value(illumination_grid_right[channel])
 
-                # -- normalize illumination to quarter-center mean for each channel --
-                for channel in illumination_grid_left:
-                    if channel.startswith("r"):
-                        illumination_grid_left[
-                            channel
-                        ] /= get_illumination_center_value(
-                            illumination_grid_left[channel]
-                        )
+                    print("       Fitting polynomial flatfield surfaces & saving output maps...")
+                    process_experiment_flatfield(
+                        illumination_grid_left=illumination_grid_left,
+                        illumination_grid_right=illumination_grid_right,
+                        output_folder=OUTPUT_FOLDER_ROUND,
+                        experiment_name_header=f"{experiment_name_header}_Well{well_name}_",
+                        target_round=TARGET_ROUND_IDX,
+                        save_maps=True,
+                        overlap_bins=5,
+                        poly_degree=5,
+                    )
+                    print(f"  [SUCCESS] Completed Round_{ROUND_FOLDER_NAME} -> Saved to {OUTPUT_FOLDER_ROUND}")
 
-                for channel in illumination_grid_right:
-                    if channel.startswith("r"):
-                        illumination_grid_right[
-                            channel
-                        ] /= get_illumination_center_value(
-                            illumination_grid_right[channel]
-                        )
-
-                process_experiment_flatfield(
-                    illumination_grid_left=illumination_grid_left,
-                    illumination_grid_right=illumination_grid_right,
-                    output_folder=OUTPUT_FOLDER,
-                    experiment_name_header=experiment_name_header
-                    + f"_Well{well_name}_",
-                    save_maps=True,
-                    overlap_bins=5,
-                    poly_degree=5,
-                )
             except Exception as exc:
                 print(
-                    f"[WARNING] Failed well index {well_index} in experiment index {experiment_index} ({experiment_folder}): {exc}"
+                    f"\n[ERROR] Failed processing Well {well_name} (index {well_index}): {exc}"
                 )
                 continue
+
     except Exception as exc:
         print(
-            f"[WARNING] Failed experiment index {experiment_index} ({experiment_list[experiment_index]}): {exc}"
+            f"\n[ERROR] Failed processing Experiment index {experiment_index} ({experiment_list[experiment_index]}): {exc}"
         )
         continue
+
+print("\n" + "=" * 80)
+print(" ALL EXPERIMENTS COMPLETED SUCCESSFULLY")
+print("=" * 80)

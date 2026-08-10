@@ -703,6 +703,7 @@ def visualize_FOV_field_layout(
     HIGHLIGHT_FOVS=None,  # e.g., ["FOV001", "FOV010"]
     COLOR_FIELD=None,  # eg: "FOV_C"
     COLOR_MAP="viridis",  # e.g., viridis, plasma, coolwarm
+    well_name=None,
     px_size_um=0.225,
     FOV_x_size_um=None,
     FOV_y_size_um=None,
@@ -717,6 +718,7 @@ def visualize_FOV_field_layout(
         HIGHLIGHT_FOVS (list, optional): List of FOV names to highlight with green thick borders
         COLOR_FIELD (str, optional): Column name to use for color mapping
         COLOR_MAP (str, optional): Matplotlib colormap name
+        well_name (str, optional): Explicit well name to use in the figure title
         px_size_um (float, optional): Pixel size in micrometers
         FOV_x_size_um (float, optional): FOV width in micrometers
         FOV_y_size_um (float, optional): FOV height in micrometers
@@ -822,13 +824,16 @@ def visualize_FOV_field_layout(
         text_x = x_pos + FOV_x_size_um / 2
         text_y = y_pos + FOV_y_size_um / 2
 
-        # Extract just the number from FOV name (e.g., 'FOV001' -> '1')
+        # Build display label only: remove round prefix like 'R1_' and simplify FOV digits.
         fov_display = row["FOV"]
-        if isinstance(fov_display, str) and fov_display.startswith("FOV"):
-            # Extract digits after 'FOV' and convert to int to remove leading zeros
-            fov_match = re.search(r"FOV0*(\d+)", fov_display)
-            if fov_match:
-                fov_display = fov_match.group(1)
+        if isinstance(fov_display, str):
+            # Remove round identifier prefix for cleaner labels (e.g., 'R2_FOV001' -> 'FOV001').
+            fov_display = re.sub(r"^R\d+_", "", fov_display)
+            if fov_display.startswith("FOV"):
+                # Extract digits after 'FOV' and convert to int-like display by trimming leading zeros.
+                fov_match = re.search(r"FOV0*(\d+)", fov_display)
+                if fov_match:
+                    fov_display = fov_match.group(1)
 
         # Calculate adaptive font size based on figure size and FOV dimensions
         min_fov_dim = min(FOV_x_size_um, FOV_y_size_um)
@@ -895,7 +900,9 @@ def visualize_FOV_field_layout(
     ax.set_ylabel("Y (in microns)")
 
     # Create dynamic title
-    well_info = vmf_df["Well"].iloc[0] if "Well" in vmf_df.columns else "Unknown"
+    well_info = well_name
+    if well_info is None:
+        well_info = vmf_df["Well"].iloc[0] if "Well" in vmf_df.columns else "Unknown"
     if COLOR_FIELD is not None:
         title = f"FOV distribution - Displayed: {COLOR_FIELD} - Well: {well_info}"
     else:
