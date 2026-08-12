@@ -336,6 +336,7 @@ def calculate_target_fov_illumination_grid(
                 gain1=gain1,
                 bias2=bias2,
                 gain2=gain2,
+                target_round_indices=[target_round],
             )
         except Exception as exc:
             print(f"  [Warning] Could not load {parquet_path}: {exc}")

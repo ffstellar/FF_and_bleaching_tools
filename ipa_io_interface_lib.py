@@ -445,7 +445,7 @@ class ParquetWrapper:
                 metadata[key] = int(metadata[key])
         return metadata
 
-    def GetAmpliconTable(self) -> pd.DataFrame:
+    def GetAmpliconTable(self, round_indices=None) -> pd.DataFrame:
 
         cat_path = self.parquet_path
         catalog = pq.read_table(cat_path, memory_map=False).to_pandas()
@@ -465,7 +465,21 @@ class ParquetWrapper:
         n_expected_peaks = len(peak_df)
         all_round_data = []
 
-        for r in self.rounds:
+        # round_indices are 0-based (matching R0, R1, ... column naming).
+        if round_indices is None:
+            rounds_to_load = self.rounds
+        else:
+            unique_indices = sorted({int(r) for r in round_indices})
+            rounds_to_load = []
+            for idx in unique_indices:
+                round_number = idx + 1
+                if round_number < 1 or round_number > self.num_rounds:
+                    raise ValueError(
+                        f"Requested round index {idx} out of range for file with {self.num_rounds} rounds."
+                    )
+                rounds_to_load.append(round_number)
+
+        for r in rounds_to_load:
             amp_path = self.cat_to_amplicon(self.parquet_path, r)
             if not os.path.exists(amp_path):
                 raise FileNotFoundError(
@@ -529,7 +543,13 @@ class ParquetWrapper:
 
 
 def create_box_info_df_from_parquet(
-    parquet_filepath, convert_to_photoe=True, bias1=48, gain1=1.9, bias2=100, gain2=0.35
+    parquet_filepath,
+    convert_to_photoe=True,
+    bias1=48,
+    gain1=1.9,
+    bias2=100,
+    gain2=0.35,
+    target_round_indices=None,
 ):
     """
     Load an amplicon intensity table from a parquet file and optionally convert
@@ -550,6 +570,9 @@ def create_box_info_df_from_parquet(
         ADC bias offset (DU) for channel 3 (default: 100).
     gain2 : float, optional
         Conversion gain (e-/DU) for channel 3 (default: 0.35).
+    target_round_indices : Iterable[int] | None, optional
+        Optional 0-based round indices to load (e.g., [0] for R0 only).
+        If None (default), all rounds are loaded.
 
     Returns
     -------
@@ -563,7 +586,7 @@ def create_box_info_df_from_parquet(
 
     # -- read metadata from the first file to get max_round --
     wrapper = ParquetWrapper(parquet_filepath)
-    df = wrapper.GetAmpliconTable()
+    df = wrapper.GetAmpliconTable(round_indices=target_round_indices)
     # max_round = first_wrapper.metadata["Rounds"] - 1
 
     df.columns = [

@@ -1,3 +1,25 @@
+# Release notes: [V2.0.1]
+# 2026-08-12 - edits by KT
+
+## Highlights
+
+- Target-round-only AMP loading: Flatfield round processing now loads only AMP files required for the selected target round, removing dependency on non-target AMP files.
+
+## Changes by Module
+
+# `ipa_io_interface_lib.py`
+- Changed: `ParquetWrapper.GetAmpliconTable()` now supports optional `round_indices` (0-based) to load a subset of rounds.
+- Changed: `create_box_info_df_from_parquet()` now accepts optional `target_round_indices` and forwards it to `GetAmpliconTable()`.
+
+# `flatfielding_report_lib.py`
+- Changed: `calculate_target_fov_illumination_grid()` now calls `create_box_info_df_from_parquet(..., target_round_indices=[target_round])` so only the requested round is loaded per FOV.
+
+## Bug Fixes & Improvements
+
+- Fixed: Missing non-target AMP files (for example AMP_RND01 when analyzing another round) no longer cause FOV load failures in flatfield processing.
+
+---
+
 # Release notes: [V2.0.0]
 # 2026-08-10 - edits by KT
 
