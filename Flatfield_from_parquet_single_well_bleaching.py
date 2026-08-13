@@ -49,6 +49,23 @@ def _parse_round_folder_number(round_folder):
     return int(match.group(1)) if match else None
 
 
+def _parse_row_col_from_filename(file_name):
+    """Extract row/column indices from trailing _r<row>c<col> token."""
+    match = re.search(
+        r"_r(\d+)c(\d+)_bleaching_profile_fit\.csv$",
+        str(file_name),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return (np.nan, np.nan)
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _normalize_name(name):
+    """Normalize names for robust user-provided filter matching."""
+    return re.sub(r"\s+", "", str(name).strip().lower())
+
+
 def _parse_structure_from_file(file_path, root_folder):
     """Return structure metadata for files under root/experiment/well/Round_<n>"""
     root_path = Path(root_folder)
@@ -93,7 +110,7 @@ if not round_folders:
     raise ValueError(f"No round folders found under {OUTPUT_ROOT_FOLDER}")
 
 
-print(round_folders)
+#print(round_folders)
 
 # ----------------------------------------------------------------------------------------------
 # -- list all bleaching related files --
@@ -131,34 +148,108 @@ if skipped_structure_count > 0:
 df_files = pd.DataFrame(structure_rows)
 
 if EXPERIMENT_FOLDER_FILTER is not None:
-    experiment_filter_set = {str(name) for name in EXPERIMENT_FOLDER_FILTER}
+    detected_experiments = sorted(df_files["experiment_folder_name"].unique().tolist())
+    detected_norm_map = {
+        _normalize_name(name): name for name in detected_experiments
+    }
+
+    requested_experiments = [str(name) for name in EXPERIMENT_FOLDER_FILTER]
+    selected_experiments = set()
+
+    for requested_name in requested_experiments:
+        requested_norm = _normalize_name(requested_name)
+        if requested_norm in detected_norm_map:
+            selected_experiments.add(detected_norm_map[requested_norm])
+            continue
+
+        # Fallback: allow unique substring matches if exact normalized match is absent.
+        substring_matches = [
+            name
+            for name in detected_experiments
+            if requested_norm in _normalize_name(name)
+        ]
+        if len(substring_matches) == 1:
+            selected_experiments.add(substring_matches[0])
+            print(
+                f"[INFO] Filter '{requested_name}' matched by substring to '{substring_matches[0]}'."
+            )
+        elif len(substring_matches) > 1:
+            print(
+                f"[WARN] Filter '{requested_name}' matched multiple experiments and was skipped: {substring_matches}"
+            )
+        else:
+            print(
+                f"[WARN] Filter '{requested_name}' did not match any detected experiment folders."
+            )
+
+    experiment_filter_set = selected_experiments
+    print(f"[INFO] Requested experiment filters: {requested_experiments}")
+    print(f"[INFO] Matched experiment folders: {sorted(experiment_filter_set)}")
+
     df_files = df_files[
         df_files["experiment_folder_name"].isin(experiment_filter_set)
     ].copy()
 
 if df_files.empty:
     raise ValueError(
-        "No bleaching profile files matched the selected experiment folders."
+        "No bleaching profile files matched the selected experiment folders. "
+        f"Available experiments include: {sorted(pd.DataFrame(structure_rows)['experiment_folder_name'].unique().tolist())}"
     )
 
 df_files["target_round_name"] = df_files["round_folder_path"].apply(
     _parse_round_folder_number
 )
-df_files["target_round"] = df_files["target_round_name"] - 1
-df_files["channel_index"] = df_files.apply(
-    lambda row: (
-        int(match.group(1))
-        if pd.notna(row["target_round"])
-        and (
-            match := re.search(
-                rf"_r{int(row['target_round'])}c(\d+)_bleaching_profile_fit\.csv$",
-                row["file_name"],
-            )
-        )
-        else np.nan
-    ),
-    axis=1,
+df_files[["parsed_row_index", "parsed_col_index"]] = df_files["file_name"].apply(
+    lambda name: pd.Series(_parse_row_col_from_filename(name), dtype="float")
 )
+
+df_files["round_row_diff"] = df_files["target_round_name"] - df_files["parsed_row_index"]
+
+offset_group_cols = ["experiment_folder_name", "well_folder_name"]
+
+df_offset_map = (
+    df_files.dropna(subset=["round_row_diff"])
+    .groupby(offset_group_cols, as_index=False)["round_row_diff"]
+    .agg(lambda s: int(s.mode().iloc[0]))
+    .rename(columns={"round_row_diff": "inferred_round_offset"})
+)
+
+df_files = df_files.merge(df_offset_map, on=offset_group_cols, how="left")
+
+global_round_row_diffs = df_files["round_row_diff"].dropna()
+global_inferred_offset = (
+    int(global_round_row_diffs.mode().iloc[0])
+    if not global_round_row_diffs.empty
+    else 1
+)
+
+df_files["inferred_round_offset"] = df_files["inferred_round_offset"].fillna(
+    global_inferred_offset
+)
+
+df_files["target_round"] = (
+    df_files["target_round_name"] - df_files["inferred_round_offset"]
+)
+
+df_files["channel_index"] = np.where(
+    df_files["parsed_row_index"] == df_files["target_round"],
+    df_files["parsed_col_index"],
+    np.nan,
+)
+
+print(
+    "[INFO] Global fallback round-to-row offset: "
+    f"{global_inferred_offset}"
+)
+
+offset_summary = (
+    df_offset_map.sort_values(offset_group_cols)
+    .to_string(index=False)
+    if not df_offset_map.empty
+    else "<none>"
+)
+print("[INFO] Inferred round-to-row offset by experiment/well:")
+print(offset_summary)
 
 if df_files["channel_index"].isna().all():
     sample_names = df_files["file_name"].head(5).tolist()
@@ -201,15 +292,28 @@ channel_colors = {
 param_cols = ["sigmoid_A", "sigmoid_k", "sigmoid_x0"]
 param_rows = []
 
-for (_round_folder, _label), _df_exp in df_files.groupby(
-    ["round_folder_path", "analysis_label"]
-):
+_grouped = list(df_files.groupby(["round_folder_path", "analysis_label"]))
+print(f"[INFO] Processing {len(_grouped)} round/analysis group(s).")
+
+for _group_index, ((_round_folder, _label), _df_exp) in enumerate(_grouped, start=1):
+    _first_row = _df_exp.iloc[0]
+    print(
+        "[INFO] "
+        f"Group {_group_index}/{len(_grouped)}: "
+        f"experiment={_first_row['experiment_folder_name']}, "
+        f"well={_first_row['well_folder_name']}, "
+        f"round={_first_row['round_folder_name']}"
+    )
+
     _safe_exp_key = str(_label).replace(os.sep, "_")
     _channel_profiles = {}
     _group_param_rows = []
 
     for _ch in sorted(_df_exp["channel_index"].dropna().unique().astype(int)):
         _row = _df_exp[_df_exp["channel_index"] == _ch].iloc[0]
+        print(
+            f"[INFO]   Loading channel {_ch} from file: {_row['file_name']}"
+        )
         _df_profile = pd.read_csv(_row["file_path"])
         _channel_profiles[int(_ch)] = _df_profile
 
