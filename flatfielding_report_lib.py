@@ -251,15 +251,12 @@ def filter_ON_sources(df, channel, round_num, all_channels=None):
 
 # ------------------------------------------------------------------------
 # -- calculate illumination flatness grid from a set of target FOVs --
-
+# Updated to support arbitrary round selection instead of assuming round 0.
 
 def calculate_target_fov_illumination_grid(
     df_target_fovs,
     x_width,
     y_width,
-    # NOTE: This is a significant change from the archived version, which assumed
-    # a fixed round-0 analysis. The current implementation supports a selected round
-    # so the same pipeline can be run against different experimental rounds.
     target_round=0,
     bin_step=50,
     signal_percentile=97,
@@ -743,7 +740,7 @@ def _make_bleaching_map(
 
 # ------------------------------------------------------------------------
 # -- process flatfield for a single well experiment folder (saving csv matrices)  --
-
+# updated to support arbitrary round selection instead of assuming round 0.
 
 def process_experiment_flatfield(
     illumination_grid_left,

@@ -198,15 +198,44 @@ channel_colors = {
     3: "purple",
 }
 
+param_cols = ["sigmoid_A", "sigmoid_k", "sigmoid_x0"]
+param_rows = []
 
 for (_round_folder, _label), _df_exp in df_files.groupby(
     ["round_folder_path", "analysis_label"]
 ):
-    fig, ax = plt.subplots(figsize=(10, 6))
+    _safe_exp_key = str(_label).replace(os.sep, "_")
+    _channel_profiles = {}
+    _group_param_rows = []
 
     for _ch in sorted(_df_exp["channel_index"].dropna().unique().astype(int)):
         _row = _df_exp[_df_exp["channel_index"] == _ch].iloc[0]
         _df_profile = pd.read_csv(_row["file_path"])
+        _channel_profiles[int(_ch)] = _df_profile
+
+        _row_out = {
+            "round_folder_path": _round_folder,
+            "analysis_label": _label,
+            "channel_index": int(_ch),
+        }
+        for _param in param_cols:
+            if _param in _df_profile.columns:
+                _vals = pd.to_numeric(_df_profile[_param], errors="coerce").dropna()
+                _row_out[_param] = float(_vals.iloc[0]) if len(_vals) > 0 else np.nan
+            else:
+                _row_out[_param] = np.nan
+        _group_param_rows.append(_row_out)
+        param_rows.append(_row_out)
+
+    if not _channel_profiles:
+        continue
+
+    # -------------------------------------------------------------------------
+    # -- FIGURE :: plot x_profile_mean overlaid by channel for each experiment
+    # -------------------------------------------------------------------------
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for _ch in sorted(_channel_profiles):
+        _df_profile = _channel_profiles[_ch]
         _x_col = "x_center_px" if "x_center_px" in _df_profile.columns else None
         _x_vals = _df_profile[_x_col] if _x_col is not None else _df_profile.index
 
@@ -242,7 +271,6 @@ for (_round_folder, _label), _df_exp in df_files.groupby(
     ax.grid(True, alpha=0.3)
     ax.legend(title="channel index")
     fig.tight_layout()
-    _safe_exp_key = str(_label).replace(os.sep, "_")
     _fig_path = os.path.join(
         _round_folder, f"{_safe_exp_key}_x_profile_by_channel.png"
     )
@@ -250,73 +278,16 @@ for (_round_folder, _label), _df_exp in df_files.groupby(
     plt.close(fig)
     print(f"Saved figure: {_fig_path}")
 
-
-# ---------------------------------------------------------------------------------
-# -- FIGURE:: compare fitted sigmoid parameters across channels for each experiment
-# ---------------------------------------------------------------------------------
-param_cols = ["sigmoid_A", "sigmoid_k", "sigmoid_x0"]
-param_rows = []
-
-for (_round_folder, _label), _df_exp in df_files.groupby(
-    ["round_folder_path", "analysis_label"]
-):
-    for _ch in sorted(_df_exp["channel_index"].dropna().unique().astype(int)):
-        _row = _df_exp[_df_exp["channel_index"] == _ch].iloc[0]
-        _df_profile = pd.read_csv(_row["file_path"])
-
-        _row_out = {
-            "round_folder_path": _round_folder,
-            "analysis_label": _label,
-            "channel_index": int(_ch),
-        }
-        for _param in param_cols:
-            if _param in _df_profile.columns:
-                _vals = pd.to_numeric(_df_profile[_param], errors="coerce").dropna()
-                _row_out[_param] = float(_vals.iloc[0]) if len(_vals) > 0 else np.nan
-            else:
-                _row_out[_param] = np.nan
-        param_rows.append(_row_out)
-
-df_param_compare = pd.DataFrame(param_rows).sort_values(
-    ["round_folder_path", "analysis_label", "channel_index"]
-)
-
-df_param_unique_labels = (
-    df_param_compare.sort_values(["analysis_label", "channel_index"])
-    .drop_duplicates(subset=["analysis_label"], keep="first")
-    .loc[:, ["analysis_label"]]
-    .reset_index(drop=True)
-)
-
-# creates a summary file in the OUTPUT_ROOT_FOLDER with all the sigmoid parameters for each round and channel
-# if the files already exists, it will append the new data to the existing file
-
-print("\nSigmoid fit parameter comparison by round folder and channel:")
-print(df_param_compare.to_string(index=False))
-_csv_path = os.path.join(OUTPUT_ROOT_FOLDER, "sigmoid_param_comparison_by_channel.csv")
-if os.path.exists(_csv_path):
-    df_param_compare.to_csv(_csv_path, mode="a", header=False, index=False)
-else:
-    df_param_compare.to_csv(_csv_path, index=False)
-
-#TODO: update this so that it appends to an existing file if it already exists, instead of overwriting it
-_unique_csv_path = os.path.join(
-    OUTPUT_ROOT_FOLDER, "sigmoid_param_comparison_unique_analysis_labels.csv"
-)
-df_param_unique_labels.to_csv(_unique_csv_path, index=False)
-print(f"Saved unique analysis label summary: {_unique_csv_path}")
-
-
-for (_round_folder, _label), _df_exp in df_param_compare.groupby(
-    ["round_folder_path", "analysis_label"]
-):
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharex=True)
-    _df_exp = _df_exp.sort_values("channel_index")
-    _x = _df_exp["channel_index"].to_numpy(dtype=int)
+    # ---------------------------------------------------------------------------------
+    # -- FIGURE:: compare fitted sigmoid parameters across channels for each experiment
+    # ---------------------------------------------------------------------------------
+    _df_param_group = pd.DataFrame(_group_param_rows).sort_values("channel_index")
+    _x = _df_param_group["channel_index"].to_numpy(dtype=int)
     _colors = [channel_colors.get(int(_ch), "black") for _ch in _x]
 
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharex=True)
     for _ax, _param in zip(axes, param_cols):
-        _y = _df_exp[_param].to_numpy(dtype=float)
+        _y = _df_param_group[_param].to_numpy(dtype=float)
         _ax.bar(_x, _y, color=_colors, alpha=0.8)
         _ax.set_title(_param)
         _ax.set_xlabel("channel index")
@@ -342,7 +313,6 @@ for (_round_folder, _label), _df_exp in df_param_compare.groupby(
     axes[0].set_ylabel("parameter value")
     fig.suptitle(f"Sigmoid parameter comparison by channel: {_label}")
     fig.tight_layout()
-    _safe_exp_key = str(_label).replace(os.sep, "_")
     _fig_path = os.path.join(
         _round_folder, f"{_safe_exp_key}_sigmoidParam_by_channel.png"
     )
@@ -350,25 +320,15 @@ for (_round_folder, _label), _df_exp in df_param_compare.groupby(
     plt.close(fig)
     print(f"Saved figure: {_fig_path}")
 
-
-# plot Sigmoid_A only with values annotated on top of the bars
-for (_round_folder, _label), _df_exp in df_param_compare.groupby(
-    ["round_folder_path", "analysis_label"]
-):
+    # plot Sigmoid_A only with values annotated on top of the bars
     fig, ax = plt.subplots(figsize=(10, 6))
-    
-    _df_exp = _df_exp.sort_values("channel_index")
-    _x = _df_exp["channel_index"].to_numpy(dtype=int)
-    _colors = [channel_colors.get(int(_ch), "black") for _ch in _x]
-
     _param = "sigmoid_A"
-    _y = _df_exp[_param].to_numpy(dtype=float)
+    _y = _df_param_group[_param].to_numpy(dtype=float)
     ax.bar(_x, _y, color=_colors, alpha=0.8)
     ax.set_title(_param)
     ax.set_xlabel("channel index")
     ax.grid(True, axis="y", alpha=0.3)
 
-      
     ax.set_ylim(0, 1)
     _ymax = np.nanmax(_y) if np.isfinite(_y).any() else 0.0
     _offset = max(0.005, 0.03 * abs(_ymax))
@@ -388,8 +348,49 @@ for (_round_folder, _label), _df_exp in df_param_compare.groupby(
     ax.set_ylabel("parameter value")
     fig.suptitle(f"Sigmoid parameter comparison by channel: {_label}")
     fig.tight_layout()
-    _safe_exp_key = str(_label).replace(os.sep, "_")
     _fig_path = os.path.join(_round_folder, f"{_safe_exp_key}_sigmoid-A_by_channel.png")
     fig.savefig(_fig_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved figure: {_fig_path}")
+
+df_param_compare = pd.DataFrame(param_rows).sort_values(
+    ["round_folder_path", "analysis_label", "channel_index"]
+)
+
+df_param_unique_labels = (
+    df_param_compare.sort_values(["analysis_label", "channel_index"])
+    .drop_duplicates(subset=["analysis_label"], keep="first")
+    .loc[:, ["analysis_label"]]
+    .reset_index(drop=True)
+)
+
+# creates a summary file in the OUTPUT_ROOT_FOLDER with all the sigmoid parameters for each round and channel
+# if the files already exists, it will append the new data to the existing file
+
+print("\nSigmoid fit parameter comparison by round folder and channel:")
+print(df_param_compare.to_string(index=False))
+_csv_path = os.path.join(OUTPUT_ROOT_FOLDER, "sigmoid_param_comparison_by_channel.csv")
+if os.path.exists(_csv_path):
+    df_existing_compare = pd.read_csv(_csv_path)
+    df_param_compare = (
+        pd.concat([df_existing_compare, df_param_compare], ignore_index=True)
+        .drop_duplicates(subset=["analysis_label", "channel_index"], keep="last")
+        .sort_values(["round_folder_path", "analysis_label", "channel_index"])
+        .reset_index(drop=True)
+    )
+    df_param_compare.to_csv(_csv_path, index=False)
+else:
+    df_param_compare.to_csv(_csv_path, index=False)
+
+_unique_csv_path = os.path.join(
+    OUTPUT_ROOT_FOLDER, "sigmoid_param_comparison_unique_analysis_labels.csv"
+)
+if os.path.exists(_unique_csv_path):
+    df_existing_unique = pd.read_csv(_unique_csv_path)
+    df_param_unique_labels = (
+        pd.concat([df_existing_unique, df_param_unique_labels], ignore_index=True)
+        .drop_duplicates(subset=["analysis_label"], keep="first")
+        .reset_index(drop=True)
+    )
+df_param_unique_labels.to_csv(_unique_csv_path, index=False)
+print(f"Saved unique analysis label summary: {_unique_csv_path}")

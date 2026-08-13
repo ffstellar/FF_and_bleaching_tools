@@ -1,3 +1,38 @@
+# Release notes: [V2.0.2]
+# 2026-08-13 - edits by KT
+
+## Highlights
+
+- Round-label alignment fix: user round selection now matches folder/AMP round labels, with automatic CAT↔AMP mapping so shifted datasets (for example AMP `RND02..RND07` with CAT `Rounds=6`) load the correct logical rounds.
+- Added per-well preflight validation of round pairing before processing, with validation summary written into each well `readme.txt`. Round validation uses a single representative CAT file per well and a directory-indexed AMP scan path.
+
+## Changes by Module
+
+# `ipa_io_interface_lib.py`
+- Changed: `create_fov_files_df()` now normalizes detected AMP/fallback rounds for selection consistency and uses CAT metadata to resolve contiguous shifted schemes.
+- Added: `ParquetWrapper` AMP round mapping (`logical round -> filename round`) so `GetAmpliconTable(round_indices=...)` loads the correct physical AMP files even when filenames are shifted.
+- Changed: `GetAmpliconTable(round_indices=...)` now applies this round map while preserving logical output column naming (`R0`, `R1`, ...).
+
+# `Flatfield_from_parquet_process_experiment_list.py`
+- Changed: `SELECT_ROUNDS` is now interpreted as file/folder round labels (for example `[2,3,4,5,6,7]`) rather than logical CAT round numbers.
+- Added: per-well CAT/AMP round-pairing precheck before heavy processing; invalid wells are skipped early.
+- Added: round validation summary is appended to well `readme.txt` (both pass and skip paths).
+
+
+## Bug Fixes & Improvements
+
+- Fixed: Prevented later-round dropouts caused by CAT metadata round indexing not matching AMP/folder round labels.
+- Fixed: Prevented off-by-one/shifted round loads that previously produced missing AMP-file errors or wrong-round channel extraction.
+- Improved safety: invalid CAT/AMP round pairing is detected per well before flatfield computation begins.
+- Improved runtime: reduced round-validation overhead substantially on large wells with many CAT files.
+
+## Upgrade Notes
+
+- `SELECT_ROUNDS` values should now be entered using observed folder/AMP round labels.
+- Internally, processing maps selected file/folder rounds to logical CAT rounds automatically.
+
+---
+
 # Release notes: [V2.0.1]
 # 2026-08-12 - edits by KT
 
@@ -10,6 +45,7 @@
 # `ipa_io_interface_lib.py`
 - Changed: `ParquetWrapper.GetAmpliconTable()` now supports optional `round_indices` (0-based) to load a subset of rounds.
 - Changed: `create_box_info_df_from_parquet()` now accepts optional `target_round_indices` and forwards it to `GetAmpliconTable()`.
+- Changed: `GetAmpliconTable()` now accepts both 0-based indices and unambiguous 1-based round numbers for round selection, then normalizes internally before bounds checks.
 
 # `flatfielding_report_lib.py`
 - Changed: `calculate_target_fov_illumination_grid()` now calls `create_box_info_df_from_parquet(..., target_round_indices=[target_round])` so only the requested round is loaded per FOV.
@@ -17,6 +53,7 @@
 ## Bug Fixes & Improvements
 
 - Fixed: Missing non-target AMP files (for example AMP_RND01 when analyzing another round) no longer cause FOV load failures in flatfield processing.
+- Fixed: Prevented false out-of-range errors from round-index base mismatches (for example `6` with a 6-round file).
 
 ---
 

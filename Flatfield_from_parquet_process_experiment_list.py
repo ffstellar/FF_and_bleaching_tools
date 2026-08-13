@@ -1,6 +1,9 @@
 from pathlib import Path
+from collections import defaultdict
+import os
 import re
 import pandas as pd
+import pyarrow.parquet as pq
 
 from signalReportFromParquet_lib import (
     visualize_FOV_field_layout,
@@ -31,7 +34,7 @@ experiment_list = [
     # r"Y:\V4_Data\Alpha2\P121003131809_noAntifade\Run01\A1",
     # r"Y:\V4_Data\Alpha2\P121003131809_FTantifade_Fresh\Run01\A1",
     # -----------------------------------------------
-    r"W:\V4\071626_100um_1K-500_1NT\P126069011951_1K_100um_Sagittal_7Rounds",
+    r"W:\V4\061826_1K-500_1NT\P126069011918_Run01_1k_Coronal_7Rounds",
 ]
 
 # -- INPUT:: experiment_header is added as file name header for all the files saved.
@@ -40,11 +43,11 @@ experiment_name_header_list = [
     # f"PYXA_Alpha2_20260608_Bleaching_P121003131809_noAntifade_",
     # f"PYXA_Alpha2_20260610_Bleaching_P121003131809_FTantifade_Fresh_",
     # ------------------------------------------------
-    f"P126069011951_1K_100um_Sagittal_7Rounds_",
+    f"P126069011918_Run01_1k_Coronal_7Rounds_",
 ]
 
 # -- optional INPUT:: set to None to process all detected rounds, or provide
-# -- a list of 1-based round numbers to process only selected rounds.
+# -- a list of round numbers to process only selected rounds.
 # -- example: [1, 3, 5]
 SELECT_ROUNDS = None
 
@@ -69,6 +72,8 @@ GAIN2 = 0.33  # photo e-/DN, 750 channel
 # ------------------------------------------------------------------------------------------
 # -- DO NOT EDIT AFTER THIS --
 # -------------------------------------------------------------------------------------------
+
+
 
 def _experiment_output_folder_name(experiment_name_header):
     # Create a safe folder name by stripping whitespace and replacing invalid characters
@@ -106,6 +111,179 @@ def _iter_output_region_roots(well_folder):
             return region_specs
 
     return [(None, None, well_folder)]
+
+
+def _cat_amp_round_alignment_report(df_fov_files):
+    """Build a per-well CAT/AMP round consistency report.
+
+    Returns
+    -------
+    tuple[bool, list[str], list[int], list[int], dict[int, int]]
+        (is_valid, report_lines, detected_logical_rounds, detected_file_rounds,
+         file_round_to_logical_round)
+    """
+    parquet_paths = sorted(
+        {
+            str(Path(p))
+            for p in df_fov_files.get("parquet_path", pd.Series(dtype=object)).dropna().tolist()
+            if str(p).strip()
+        }
+    )
+
+    # Standard fast-path behavior: validate round pairing from one representative
+    # CAT file per well instead of scanning every CAT file.
+    if parquet_paths:
+        parquet_paths = [parquet_paths[0]]
+
+    detected_logical_rounds = sorted(
+        {
+            int(round_num)
+            for rounds_list in df_fov_files.get("rounds_available", pd.Series(dtype=object)).dropna()
+            for round_num in rounds_list
+            if round_num is not None
+        }
+    )
+    detected_file_rounds = []
+    file_round_to_logical_round = {}
+
+    report_lines = []
+    issues = []
+
+    if not parquet_paths:
+        issues.append("No CAT parquet files detected for this well.")
+        report_lines.append("Detected logical rounds (from FOV metadata): []")
+        report_lines.append("Detected file/folder rounds: []")
+        report_lines.append("File->logical round map: {}")
+        report_lines.append("CAT round counts: []")
+        report_lines.append("AMP filename rounds: []")
+        report_lines.append("Round pairing check: FAILED")
+        report_lines.extend([f"Issue: {msg}" for msg in issues])
+        return False, report_lines, detected_logical_rounds, detected_file_rounds, file_round_to_logical_round
+
+    cat_round_counts = set()
+    amp_file_round_tokens_union = set()
+
+    # Build a directory-level AMP index once so we avoid an expensive glob call
+    # for every single CAT file in large wells.
+    amp_index = defaultdict(set)
+    amp_name_pattern = re.compile(
+        r"^AMP(?P<id>[^_]+)_RND(?P<round>\d+)_(?P<suffix>.+)\.parquet$",
+        flags=re.IGNORECASE,
+    )
+    cat_dirs = sorted({str(Path(p).parent) for p in parquet_paths})
+    for cat_dir in cat_dirs:
+        try:
+            with os.scandir(cat_dir) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    match = amp_name_pattern.match(entry.name)
+                    if match is None:
+                        continue
+                    id_part = match.group("id")
+                    round_token = int(match.group("round"))
+                    suffix = match.group("suffix")
+                    amp_index[(cat_dir, id_part, suffix)].add(round_token)
+        except Exception as exc:
+            issues.append(f"Could not scan AMP files in {cat_dir}: {exc}")
+
+    for cat_path_str in parquet_paths:
+        cat_path = Path(cat_path_str)
+        try:
+            meta = pq.read_metadata(cat_path).metadata or {}
+            rounds_raw = meta.get(b"Rounds")
+            cat_rounds = int(rounds_raw.decode()) if rounds_raw is not None else None
+        except Exception as exc:
+            issues.append(f"Could not read CAT metadata for {cat_path}: {exc}")
+            continue
+
+        if cat_rounds is None or cat_rounds <= 0:
+            issues.append(f"Invalid CAT rounds metadata for {cat_path}: {cat_rounds}")
+            continue
+
+        cat_round_counts.add(cat_rounds)
+
+        stem = cat_path.stem
+        first_underscore = stem.find("_")
+        if first_underscore == -1:
+            issues.append(f"Unexpected CAT filename format: {cat_path.name}")
+            continue
+
+        id_part = (
+            stem[3:first_underscore] if stem.startswith("CAT") else stem[:first_underscore]
+        )
+        suffix = stem[first_underscore + 1 :]
+        amp_file_rounds = sorted(
+            amp_index.get((str(cat_path.parent), id_part, suffix), set())
+        )
+        amp_file_round_tokens_union.update(amp_file_rounds)
+
+        expected = cat_rounds
+        expected_1_based = list(range(1, expected + 1))
+        expected_0_based = list(range(0, expected))
+
+        pairing_ok = False
+        local_map = {}
+        if amp_file_rounds == expected_1_based:
+            pairing_ok = True
+            local_map = {file_round: file_round for file_round in amp_file_rounds}
+        elif amp_file_rounds == expected_0_based:
+            pairing_ok = True
+            local_map = {file_round: file_round + 1 for file_round in amp_file_rounds}
+        elif (
+            len(amp_file_rounds) == expected
+            and amp_file_rounds[-1] - amp_file_rounds[0] + 1 == expected
+        ):
+            pairing_ok = True
+            shift = amp_file_rounds[0] - 1
+            local_map = {file_round: file_round - shift for file_round in amp_file_rounds}
+
+        if not pairing_ok:
+            issues.append(
+                f"CAT/AMP round mismatch for {cat_path.name}: "
+                f"CAT rounds={cat_rounds}, AMP rounds={amp_file_rounds}"
+            )
+        else:
+            for file_round, logical_round in local_map.items():
+                existing = file_round_to_logical_round.get(file_round)
+                if existing is None:
+                    file_round_to_logical_round[file_round] = logical_round
+                elif existing != logical_round:
+                    issues.append(
+                        f"Conflicting file->logical round mapping for file round {file_round}: "
+                        f"{existing} vs {logical_round}"
+                    )
+
+    cat_round_counts_sorted = sorted(cat_round_counts)
+    amp_file_rounds_sorted = sorted(amp_file_round_tokens_union)
+    detected_file_rounds = amp_file_rounds_sorted
+
+    if len(cat_round_counts_sorted) > 1:
+        issues.append(
+            f"Inconsistent CAT round counts across FOVs: {cat_round_counts_sorted}"
+        )
+
+    report_lines.append(
+        f"Round validation scope: single CAT sample ({Path(parquet_paths[0]).name})"
+    )
+    report_lines.append(
+        f"Detected logical rounds (from FOV metadata): {detected_logical_rounds}"
+    )
+    report_lines.append(f"Detected file/folder rounds: {detected_file_rounds}")
+    report_lines.append(
+        "File->logical round map: "
+        + str({k: file_round_to_logical_round[k] for k in sorted(file_round_to_logical_round)})
+    )
+    report_lines.append(f"CAT round counts: {cat_round_counts_sorted}")
+    report_lines.append(f"AMP filename rounds: {amp_file_rounds_sorted}")
+
+    is_valid = len(issues) == 0
+    report_lines.append(
+        "Round pairing check: PASSED" if is_valid else "Round pairing check: FAILED"
+    )
+    report_lines.extend([f"Issue: {msg}" for msg in issues])
+    return is_valid, report_lines, detected_logical_rounds, detected_file_rounds, file_round_to_logical_round
+
 
 # confirm that the experiment list and header list have the same length
 if len(experiment_list) != len(experiment_name_header_list):
@@ -218,6 +396,33 @@ for experiment_index in range(total_experiments):
 
                 readme_path = OUTPUT_FOLDER_WELL / "readme.txt"
 
+                print(f"\n  [INFO] Validating round pairing and consistency across FOVs for {well_name}...")
+                # Validate round pairing before any heavy per-round processing.
+                (
+                    rounds_ok,
+                    round_report_lines,
+                    detected_logical_rounds,
+                    detected_file_rounds,
+                    file_round_to_logical_round,
+                ) = _cat_amp_round_alignment_report(df_fov_files)
+                round_report_block = "Round validation summary:\n" + "\n".join(round_report_lines) + "\n"
+                for line in round_report_lines:
+                    print(f"  [ROUND CHECK] {line}")
+                if not rounds_ok:
+                    warning_msg = (
+                        "Round pairing validation failed for this well. "
+                        "Skipping flatfield generation."
+                    )
+                    print(f"  [WARNING] {warning_msg}")
+                    readme_text = (
+                        "Flatfield processing was skipped for this well.\n\n"
+                        f"Well: {well_name}\n"
+                        f"Reason: {warning_msg}\n\n"
+                        + round_report_block
+                    )
+                    readme_path.write_text(readme_text, encoding="utf-8")
+                    continue
+
                 # Check minimum FOV threshold
                 if total_useable_fovs < MIN_USEABLE_FOVS_PER_WELL:
                     warning_msg = (
@@ -234,7 +439,8 @@ for experiment_index in range(total_experiments):
                         f"Well: {well_name}\n"
                         f"Minimum required usable FOVs: {MIN_USEABLE_FOVS_PER_WELL}\n"
                         f"Detected Left={total_useable_left}, Right={total_useable_right}, Total={total_useable_fovs}\n\n"
-                        f"Reason: {warning_msg}\n"
+                        f"Reason: {warning_msg}\n\n"
+                        + round_report_block
                     )
                     readme_path.write_text(readme_text, encoding="utf-8")
                     print(f"  [INFO] Wrote skip reason to: {readme_path}")
@@ -244,7 +450,8 @@ for experiment_index in range(total_experiments):
                     "Flatfield processing threshold check passed for this well.\n\n"
                     f"Well: {well_name}\n"
                     f"Minimum required usable FOVs: {MIN_USEABLE_FOVS_PER_WELL}\n"
-                    f"Detected Left={total_useable_left}, Right={total_useable_right}, Total={total_useable_fovs}\n"
+                    f"Detected Left={total_useable_left}, Right={total_useable_right}, Total={total_useable_fovs}\n\n"
+                    + round_report_block
                 )
                 readme_path.write_text(readme_text, encoding="utf-8")
                 print(f"  [INFO] Wrote threshold summary to: {readme_path}")
@@ -282,16 +489,14 @@ for experiment_index in range(total_experiments):
                     print("  [SUCCESS] Saved unified layout figures to well folder.")
 
                 # 5. Detect available rounds across combined data
-                if "rounds_available" in df_fov_files.columns:
-                    rounds_in_target_fovs = sorted({
-                        int(round_num)
-                        for rounds_list in df_fov_files["rounds_available"].dropna()
-                        for round_num in rounds_list if round_num is not None
-                    })
-                else:
+                if detected_file_rounds:
+                    rounds_in_target_fovs = detected_file_rounds
+                elif "round" in df_fov_files.columns:
                     rounds_in_target_fovs = sorted(df_fov_files["round"].dropna().astype(int).unique().tolist())
+                else:
+                    rounds_in_target_fovs = []
 
-                print(f"  [INFO] Detected rounds in FOV metadata: {rounds_in_target_fovs}")
+                print(f"  [INFO] Detected file/folder rounds in well: {rounds_in_target_fovs}")
 
                 if SELECT_ROUNDS is None:
                     rounds_to_process = rounds_in_target_fovs
@@ -302,18 +507,38 @@ for experiment_index in range(total_experiments):
                     if skipped:
                         print(f"  [WARNING] Selected rounds not found in dataset and skipped: {skipped}")
 
-                print(f"  [INFO] Target rounds selected for processing: {rounds_to_process}")
+                if not rounds_to_process:
+                    print("  [WARNING] No valid file/folder rounds selected for this well. Skipping.")
+                    continue
+
+                missing_mapping = [r for r in rounds_to_process if r not in file_round_to_logical_round]
+                if missing_mapping:
+                    print(
+                        "  [WARNING] Missing file->logical mapping for selected rounds "
+                        f"{missing_mapping}. Skipping these rounds."
+                    )
+                    rounds_to_process = [r for r in rounds_to_process if r in file_round_to_logical_round]
+
+                if not rounds_to_process:
+                    print("  [WARNING] Selected rounds had no valid file->logical mapping. Skipping well.")
+                    continue
+
+                print(f"  [INFO] Target file/folder rounds selected for processing: {rounds_to_process}")
 
                 # 6. Process flatfields once per round using combined FOV tables (retaining raw numeric FOVs)
                 FOV_X_WIDTH = 3103
                 FOV_Y_WIDTH = 2083
                 total_rounds = len(rounds_to_process)
 
-                for rnd_idx, TARGET_ROUND in enumerate(rounds_to_process, start=1):
-                    ROUND_FOLDER_NAME = TARGET_ROUND
-                    TARGET_ROUND_IDX = int(TARGET_ROUND) - 1
+                for rnd_idx, TARGET_ROUND_FILE in enumerate(rounds_to_process, start=1):
+                    ROUND_FOLDER_NAME = TARGET_ROUND_FILE
+                    TARGET_ROUND_LOGICAL = int(file_round_to_logical_round[TARGET_ROUND_FILE])
+                    TARGET_ROUND_IDX = TARGET_ROUND_LOGICAL - 1
 
-                    print(f"\n  ---> Processing Round [{rnd_idx}/{total_rounds}]: Round_{ROUND_FOLDER_NAME} (0-index: {TARGET_ROUND_IDX})")
+                    print(
+                        f"\n  ---> Processing Round [{rnd_idx}/{total_rounds}]: "
+                        f"Round_{ROUND_FOLDER_NAME} (logical round: {TARGET_ROUND_LOGICAL}, 0-index: {TARGET_ROUND_IDX})"
+                    )
 
                     OUTPUT_FOLDER_ROUND = OUTPUT_FOLDER_WELL / f"Round_{ROUND_FOLDER_NAME}"
                     OUTPUT_FOLDER_ROUND.mkdir(parents=True, exist_ok=True)

@@ -393,6 +393,7 @@ class ParquetWrapper:
         self.metadata = self.get_metadata()
         self.num_rounds = self.metadata.get("Rounds", 0)
         self.rounds = list(range(1, self.num_rounds + 1))
+        self._amp_round_map = self._build_amp_round_map()
 
     @staticmethod
     def cat_to_amplicon(parquet_path: str, round_id: int) -> str:
@@ -419,6 +420,69 @@ class ParquetWrapper:
         )
         suffix = stem[first_underscore + 1 :]
         return os.path.join(folder, f"VOX{id_part}_RND{round_id:02d}_{suffix}.parquet")
+
+    @staticmethod
+    def _catalog_id_and_suffix(parquet_path: str):
+        stem = os.path.splitext(os.path.basename(parquet_path))[0]
+        first_underscore = stem.find("_")
+        if first_underscore == -1:
+            return None, None
+        id_part = (
+            stem[3:first_underscore]
+            if stem.startswith("CAT")
+            else stem[:first_underscore]
+        )
+        suffix = stem[first_underscore + 1 :]
+        return id_part, suffix
+
+    def _build_amp_round_map(self):
+        """Map logical round number (1..N) to physical AMP filename round token.
+
+        Logical rounds come from CAT metadata (Rounds). AMP files can be shifted
+        (for example RND02..RND07 for six logical rounds), so we detect a
+        contiguous shift and map accordingly.
+        """
+        if self.num_rounds <= 0:
+            return {r: r for r in self.rounds}
+
+        id_part, suffix = self._catalog_id_and_suffix(self.parquet_path)
+        if id_part is None or suffix is None:
+            return {r: r for r in self.rounds}
+
+        pattern = os.path.join(
+            self.directory, f"AMP{id_part}_RND*_{suffix}.parquet"
+        )
+        amp_paths = glob.glob(pattern)
+        round_tokens = []
+        for amp_path in amp_paths:
+            match = re.search(r"_RND(\d+)_", os.path.basename(amp_path), flags=re.IGNORECASE)
+            if match is not None:
+                round_tokens.append(int(match.group(1)))
+
+        available = sorted(set(round_tokens))
+        expected = self.num_rounds
+        logical_rounds = list(range(1, expected + 1))
+
+        # Canonical naming: 1..N
+        if available == logical_rounds:
+            return {r: r for r in logical_rounds}
+
+        # 0-based naming: 0..N-1
+        if available == list(range(0, expected)):
+            return {r: r - 1 for r in logical_rounds}
+
+        # Shifted contiguous naming (for example 2..7 when N=6).
+        if len(available) == expected and (available[-1] - available[0] + 1) == expected:
+            shift = available[0] - 1
+            if shift != 0:
+                print(
+                    "[INFO] Detected shifted AMP round naming. "
+                    f"Logical rounds 1..{expected} map to file rounds {available[0]}..{available[-1]}."
+                )
+            return {r: r + shift for r in logical_rounds}
+
+        # Fallback: identity mapping; missing files will still raise explicit errors.
+        return {r: r for r in logical_rounds}
 
     def _index_to_coords(self, indices):
         """
@@ -470,20 +534,22 @@ class ParquetWrapper:
             rounds_to_load = self.rounds
         else:
             unique_indices = sorted({int(r) for r in round_indices})
+
             rounds_to_load = []
             for idx in unique_indices:
-                round_number = idx + 1
-                if round_number < 1 or round_number > self.num_rounds:
+                if idx < 0 or idx >= self.num_rounds:
                     raise ValueError(
                         f"Requested round index {idx} out of range for file with {self.num_rounds} rounds."
                     )
+                round_number = idx + 1
                 rounds_to_load.append(round_number)
 
         for r in rounds_to_load:
-            amp_path = self.cat_to_amplicon(self.parquet_path, r)
+            file_round = self._amp_round_map.get(r, r)
+            amp_path = self.cat_to_amplicon(self.parquet_path, file_round)
             if not os.path.exists(amp_path):
                 raise FileNotFoundError(
-                    f"Amplicon file missing for round {r}: {amp_path}"
+                    f"Amplicon file missing for logical round {r} (file round {file_round}): {amp_path}"
                 )
 
             amp_meta = pq.read_metadata(amp_path)
@@ -832,18 +898,20 @@ def _parse_round_index(path_or_stem):
     path_obj = Path(str(path_or_stem))
     filename = path_obj.name
 
-    # Match filename tokens like "RND01", "Round01", "_RND01_", or "-Round01-".
+    # Match filename tokens like "RND1", "RND01", "Round_7", "_RND007_", etc.
     match = re.search(
-        r"(?:^|[_-])(?:RND|Round)_?(\d{2})(?:[_-]|\.|$)",
+        r"(?:^|[_-])(?:RND|Round)_?0*(\d{1,3})(?:[_-]|\.|$)",
         filename,
         flags=re.IGNORECASE,
     )
     if match is not None:
         return int(match.group(1))
 
-    # Fall back to path segments like "Round01", "Round_01", or "RND01".
+    # Fall back to path segments like "Round1", "Round_01", "RND01", or "RND7".
     for part in reversed(path_obj.parts):
-        folder_match = re.match(r"^(?:RND|Round)_?(\d{2})$", part, flags=re.IGNORECASE)
+        folder_match = re.match(
+            r"^(?:RND|Round)_?0*(\d{1,3})$", part, flags=re.IGNORECASE
+        )
         if folder_match is not None:
             return int(folder_match.group(1))
 
@@ -862,6 +930,54 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
     _re_parquet = re.compile(r"^CAT.+\.parquet$", re.IGNORECASE)
     _re_amp = re.compile(r"^AMP.+\.parquet$", re.IGNORECASE)
     _re_dapi = re.compile(r"^FOV.+_405_Nuc\.tif$", re.IGNORECASE)
+    amp_round_parse_failures = []
+
+    def _get_cat_round_count(cat_path):
+        """Read CAT metadata round count, or None if unavailable."""
+        if cat_path is None:
+            return None
+        try:
+            meta = pq.read_metadata(cat_path).metadata or {}
+            rounds_raw = meta.get(b"Rounds")
+            if rounds_raw is None:
+                return None
+            return int(rounds_raw.decode())
+        except Exception:
+            return None
+
+    def _normalize_rounds_for_selection(round_values, expected_round_count=None):
+        """Normalize parsed round tokens to 1-based values used by round selection UI.
+
+        Some datasets encode AMP rounds as RND00..RNDNN (0-based), while others
+        use RND01..RNDNN (1-based). Downstream scripts select rounds using 1-based
+        numbers, so we normalize here to avoid off-by-one targeting.
+
+        If CAT metadata provides an expected round count and parsed AMP rounds are a
+        contiguous block with that exact length (for example 2..7 for six rounds),
+        we shift the block so it maps to 1..N.
+        """
+        cleaned = sorted({int(r) for r in round_values if r is not None})
+        if not cleaned:
+            return []
+
+        if expected_round_count is not None and expected_round_count > 0:
+            expected_round_count = int(expected_round_count)
+            # Exact 0-based sequence 0..N-1
+            if cleaned == list(range(0, expected_round_count)):
+                return [r + 1 for r in cleaned]
+            # Exact 1-based sequence 1..N
+            if cleaned == list(range(1, expected_round_count + 1)):
+                return cleaned
+            # Contiguous shifted sequence with N rounds, e.g. 2..7 for N=6
+            is_contiguous = (cleaned[-1] - cleaned[0] + 1) == len(cleaned)
+            if is_contiguous and len(cleaned) == expected_round_count:
+                shift = 1 - cleaned[0]
+                return [r + shift for r in cleaned]
+
+        # Heuristic: presence of round 0 implies 0-based encoding.
+        if 0 in cleaned:
+            return [r + 1 for r in cleaned]
+        return cleaned
 
     # -- single directory walk to collect all three file types at once --
     for dirpath, _dirnames, filenames in os.walk(well_folder):
@@ -876,6 +992,8 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
                 round_idx = _parse_round_index(fpath)
                 if idx is not None and round_idx is not None:
                     amp_rounds_by_idx.setdefault(idx, set()).add(round_idx)
+                else:
+                    amp_round_parse_failures.append(str(fpath))
             elif _re_dapi.match(fname):
                 idx = _parse_fov_index(fpath.stem)
                 if idx is not None:
@@ -891,6 +1009,12 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
 
     fov_records = []
 
+    if amp_round_parse_failures:
+        print(
+            f"Warning: could not parse round token in {len(amp_round_parse_failures)} AMP file(s). "
+            f"Example: {amp_round_parse_failures[0]}"
+        )
+
     if vmf_by_idx:
         # -- primary path: build records anchored on VMF files --
         for fov_index, vmf_file in sorted(vmf_by_idx.items()):
@@ -901,7 +1025,11 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
             fov_c_str, fov_r_str = cr
             parquet_file = parquet_by_idx.get(fov_index)
             dapi_file = dapi_by_idx.get(fov_index)
-            rounds_available = sorted(amp_rounds_by_idx.get(fov_index, set()))
+            cat_round_count = _get_cat_round_count(parquet_file)
+            rounds_available = _normalize_rounds_for_selection(
+                amp_rounds_by_idx.get(fov_index, set()),
+                expected_round_count=cat_round_count,
+            )
             if not rounds_available:
                 fallback_round = _parse_round_index(
                     parquet_file
@@ -910,7 +1038,10 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
                     if vmf_file is not None
                     else dapi_file
                 )
-                rounds_available = [fallback_round] if fallback_round is not None else []
+                rounds_available = _normalize_rounds_for_selection(
+                    [fallback_round],
+                    expected_round_count=cat_round_count,
+                )
 
             round_index = rounds_available[0] if rounds_available else None
             fov_records.append(
@@ -940,10 +1071,17 @@ def create_fov_files_df(well_folder, check_for_vmf=True):
         for fov_index in all_fov_indices:
             source_file = parquet_by_idx.get(fov_index) or dapi_by_idx.get(fov_index)
             cr = _parse_cr(source_file.stem) if source_file is not None else None
-            rounds_available = sorted(amp_rounds_by_idx.get(fov_index, set()))
+            cat_round_count = _get_cat_round_count(parquet_by_idx.get(fov_index))
+            rounds_available = _normalize_rounds_for_selection(
+                amp_rounds_by_idx.get(fov_index, set()),
+                expected_round_count=cat_round_count,
+            )
             if not rounds_available:
                 fallback_round = _parse_round_index(source_file)
-                rounds_available = [fallback_round] if fallback_round is not None else []
+                rounds_available = _normalize_rounds_for_selection(
+                    [fallback_round],
+                    expected_round_count=cat_round_count,
+                )
 
             round_index = rounds_available[0] if rounds_available else None
             fov_records.append(
